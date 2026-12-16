@@ -1,0 +1,104 @@
+name: Build 3DS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkitarm:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Garantir citro2d e citro3d
+        run: |
+          set -e
+          # A V4.3 usa citro2d/citro3d (interface com fundo). A imagem
+          # devkitpro/devkitarm ja costuma trazer os dois, mas se algum
+          # deles faltar, instala via dkp-pacman. Se o DEVKITPRO nao
+          # estiver definido, o make vai falhar do mesmo jeito e mostrar
+          # o motivo.
+          if [ -n "$DEVKITPRO" ] && [ ! -f "$DEVKITPRO/libctru/lib/libcitro2d.a" ]; then
+            sudo dkp-pacman -S --noconfirm 3ds-citro2d 3ds-citro3d || dkp-pacman -S --noconfirm 3ds-citro2d 3ds-citro3d
+          fi
+          ls "$DEVKITPRO/libctru/lib/libcitro2d.a" "$DEVKITPRO/libctru/lib/libcitro3d.a" 2>/dev/null || echo "citro2d/citro3d nao encontrados em \$DEVKITPRO/libctru/lib - o make vai mostrar o erro"
+
+      - name: Build 3DSX e SMDH
+        run: make
+
+      - name: Cache bannertool e makerom
+        uses: actions/cache@v4
+        id: cache-tools
+        with:
+          path: tools
+          # A chave muda se o workflow mudar, ai as ferramentas sao
+          # baixadas/compiladas de novo. Sem cache (primeira execucao
+          # ou cache expirado), o passo seguinte instala tudo.
+          key: 3ds-tools-bannertool-1.2.2-projectctr-${{ hashFiles('.github/workflows/build.yml') }}
+
+      - name: Instalar bannertool e makerom
+        if: steps.cache-tools.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          mkdir -p tools
+          curl -fL https://github.com/Epicpkmn11/bannertool/releases/download/v1.2.2/bannertool.zip -o /tmp/bannertool.zip
+          python3 -m zipfile -e /tmp/bannertool.zip /tmp/bannertool
+          cp /tmp/bannertool/linux-x86_64/bannertool tools/bannertool
+          chmod +x tools/bannertool
+          rm -rf /tmp/Project_CTR
+          git clone --recursive https://github.com/3DSGuy/Project_CTR.git /tmp/Project_CTR
+          make -C /tmp/Project_CTR/makerom deps -j2
+          make -C /tmp/Project_CTR/makerom program -j2
+          cp /tmp/Project_CTR/makerom/bin/makerom tools/makerom
+          chmod +x tools/makerom
+          test -x tools/bannertool
+          test -x tools/makerom
+          ls -l tools/bannertool tools/makerom
+
+      - name: Build CIA
+        run: |
+          set -e
+          export PATH="$PWD/tools:$PATH"
+          test -x tools/bannertool
+          test -x tools/makerom
+          ls -l
+          test -f StreetpassCoin3DS.rsf
+          BANNER=$(find . -maxdepth 2 -name "banner.png" | head -n 1)
+          ICON=$(find . -maxdepth 2 -name "icon.png" | head -n 1)
+          test -n "$BANNER"
+          test -n "$ICON"
+          echo "BANNER=$BANNER ICON=$ICON"
+          mkdir -p build
+          # Som do banner (menu HOME, so no .cia instalado): usa o
+          # banner.wav da raiz do repo (stereo 44100 Hz, <=3s) e
+          # romfs/bgm.wav (mono 22050 Hz). Se faltarem ou estiverem
+          # fora do formato, o build FALHA (nada de silencio mudo).
+          test -s banner.wav
+          test -s romfs/bgm.wav
+          md5sum banner.wav romfs/bgm.wav banner.png icon.png
+          python3 -c "import wave; w=wave.open('banner.wav'); assert (w.getnchannels(),w.getframerate(),w.getsampwidth())==(2,44100,2), 'banner.wav fora do formato'; assert w.getnframes()/w.getframerate()<=3.0; print('banner.wav ok stereo 44100 16-bit')"
+          python3 -c "import wave; w=wave.open('romfs/bgm.wav'); assert (w.getnchannels(),w.getframerate(),w.getsampwidth())==(1,22050,2), 'bgm.wav fora do formato'; print('bgm.wav ok mono 22050 16-bit')" 
+          AUDIO=banner.wav
+          echo "AUDIO=$AUDIO"
+          bannertool makebanner -i "$BANNER" -a "$AUDIO" -o build/banner.bnr
+          bannertool makesmdh -s "Streetpass Coin 3DS" -l "Streetpass Coin 3DS" -p "DarknessMetal7" -i "$ICON" -o build/icon.icn
+          test -f build/banner.bnr
+          test -f build/icon.icn
+          ELF=$(find . -maxdepth 3 -name "*.elf" | head -n 1)
+          test -n "$ELF"
+          test -f "$ELF"
+          echo "ELF=$ELF"
+          makerom -f cia -o StreetpassCoin3DS.cia -DAPP_ENCRYPTED=false -rsf StreetpassCoin3DS.rsf -target t -exefslogo -elf "$ELF" -icon build/icon.icn -banner build/banner.bnr -major 1 -minor 0 -micro 0
+          ls -lh *.cia *.3dsx *.smdh
+
+      - name: Upload artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: StreetpassCoin3DS
+          path: |
+            *.3dsx
+            *.smdh
+            *.cia
